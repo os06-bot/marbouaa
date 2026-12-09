@@ -21,30 +21,24 @@ def home():
 def send_push():
     data = request.get_json(silent=True) or {}
     token = (data.get("token") or "").strip()
-    title = (data.get("title") or "—”«·… ÃœÌœ…").strip()
+    title = (data.get("title") or "New Message").strip()
     body = (data.get("body") or "").strip()
     chat_id = (data.get("chatId") or "").strip()
+    sender_id = (data.get("senderId") or "").strip()
 
     if not token or not body:
         return jsonify({"error": "missing token or body"}), 400
 
     msg = messaging.Message(
         token=token,
-        notification=messaging.Notification(
-            title=title,
-            body=body,
-        ),
         data={
             "chatId": chat_id,
+            "senderId": sender_id,
             "senderName": title,
             "text": body,
         },
         android=messaging.AndroidConfig(
             priority="high",
-            notification=messaging.AndroidNotification(
-                channel_id="marbouaa_messages",
-                sound="default",
-            ),
         ),
     )
 
