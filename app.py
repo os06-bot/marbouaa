@@ -16,7 +16,7 @@ logger = logging.getLogger("marbouaa-server")
 
 app = Flask(__name__)
 SERVER_START_TS = time.time()
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.3.1"
 REQUIRE_PUSH_AUTH = (os.environ.get("REQUIRE_PUSH_AUTH") or "false").lower() == "true"
 
 cred_json = os.environ.get("FIREBASE_CREDENTIALS_JSON")
@@ -34,23 +34,9 @@ ALLOWED_ORIGINS = {
 DEFAULT_ICE_SERVERS = [
     {"urls": "stun:stun.l.google.com:19302"},
     {"urls": "stun:stun1.l.google.com:19302"},
+    {"urls": "stun:stun2.l.google.com:19302"},
+    {"urls": "stun:stun3.l.google.com:19302"},
     {"urls": "stun:stun.cloudflare.com:3478"},
-    {"urls": "stun:openrelay.metered.ca:80"},
-    {
-        "urls": "turn:openrelay.metered.ca:80",
-        "username": "openrelayproject",
-        "credential": "openrelayproject",
-    },
-    {
-        "urls": "turn:openrelay.metered.ca:443",
-        "username": "openrelayproject",
-        "credential": "openrelayproject",
-    },
-    {
-        "urls": "turn:openrelay.metered.ca:443?transport=tcp",
-        "username": "openrelayproject",
-        "credential": "openrelayproject",
-    },
     {"urls": "stun:global.stun.twilio.com:3478"},
 ]
 
