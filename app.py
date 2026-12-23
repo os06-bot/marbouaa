@@ -1,7 +1,9 @@
 from collections import defaultdict, deque
 from datetime import timedelta
 import json
+import logging
 import os
+import threading
 import time
 from urllib.request import Request, urlopen
 
@@ -9,9 +11,12 @@ from flask import Flask, jsonify, make_response, request
 import firebase_admin
 from firebase_admin import auth as fb_auth, credentials, messaging
 
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("marbouaa-server")
+
 app = Flask(__name__)
 SERVER_START_TS = time.time()
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 REQUIRE_PUSH_AUTH = (os.environ.get("REQUIRE_PUSH_AUTH") or "false").lower() == "true"
 
 cred_json = os.environ.get("FIREBASE_CREDENTIALS_JSON")
@@ -49,21 +54,67 @@ DEFAULT_ICE_SERVERS = [
     {"urls": "stun:global.stun.twilio.com:3478"},
 ]
 
-_dynamic_ice_cache = {"fetched_at": 0.0, "servers": []}
+_ice_lock = threading.Lock()
+_dynamic_ice_cache = {"fetched_at": 0.0, "ttl": 300.0, "servers": []}
+
+_rate_lock = threading.Lock()
 _rate_buckets = defaultdict(deque)
-RATE_LIMIT_MAX = 60
+_last_rate_sweep = time.time()
+RATE_LIMIT_SEND_MAX = 60
+RATE_LIMIT_ICE_MAX = 120
 RATE_LIMIT_WINDOW_SEC = 60.0
+RATE_SWEEP_INTERVAL_SEC = 120.0
+MAX_RATE_KEYS = 4096
 
 
-def _is_rate_limited(client_ip: str) -> bool:
+def _safe_str(raw_value, max_len: int = 512) -> str:
+    if raw_value is None or not isinstance(raw_value, (str, int, float, bool)):
+        return ""
+    return str(raw_value).strip()[:max_len]
+
+
+def _safe_http_url(raw_value, max_len: int = 512) -> str:
+    val = _safe_str(raw_value, max_len=max_len)
+    if not val:
+        return ""
+    if val.startswith("https://") or val.startswith("http://"):
+        return val
+    return ""
+
+
+def _client_ip() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        # On Render's reverse proxy, the rightmost hop appended by the platform
+        # is not spoofable by the client.
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return (request.remote_addr or "unknown").strip()
+
+
+def _is_rate_limited(bucket_key: str, max_requests: int) -> bool:
+    global _last_rate_sweep
     now = time.time()
-    bucket = _rate_buckets[client_ip]
-    while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SEC:
-        bucket.popleft()
-    if len(bucket) >= RATE_LIMIT_MAX:
-        return True
-    bucket.append(now)
-    return False
+    with _rate_lock:
+        if now - _last_rate_sweep > RATE_SWEEP_INTERVAL_SEC or len(_rate_buckets) > MAX_RATE_KEYS:
+            stale_keys = [
+                k for k, q in _rate_buckets.items()
+                if not q or now - q[-1] > RATE_LIMIT_WINDOW_SEC
+            ]
+            for k in stale_keys:
+                _rate_buckets.pop(k, None)
+            if len(_rate_buckets) > MAX_RATE_KEYS:
+                _rate_buckets.clear()
+            _last_rate_sweep = now
+
+        bucket = _rate_buckets[bucket_key]
+        while bucket and now - bucket[0] > RATE_LIMIT_WINDOW_SEC:
+            bucket.popleft()
+        if len(bucket) >= max_requests:
+            return True
+        bucket.append(now)
+        return False
 
 
 def _verify_optional_firebase_auth():
@@ -84,15 +135,6 @@ def _verify_optional_firebase_auth():
         return None, ("invalid_or_expired_token", 401)
 
 
-def _safe_http_url(raw_value: str, max_len: int = 512) -> str:
-    val = (raw_value or "").strip()
-    if not val or len(val) > max_len:
-        return ""
-    if val.startswith("https://") or val.startswith("http://"):
-        return val
-    return ""
-
-
 def _resolve_ice_servers():
     servers = []
 
@@ -102,26 +144,37 @@ def _resolve_ice_servers():
             parsed = json.loads(custom_json)
             if isinstance(parsed, list):
                 servers.extend(item for item in parsed if isinstance(item, dict))
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("Failed to parse CUSTOM_ICE_SERVERS_JSON: %s", type(e).__name__)
 
     metered_url = (os.environ.get("METERED_CREDENTIALS_URL") or "").strip()
     if metered_url.startswith("https://"):
         now = time.time()
-        if now - _dynamic_ice_cache["fetched_at"] > 300:
+        should_fetch = False
+        cached = []
+        with _ice_lock:
+            cached = list(_dynamic_ice_cache["servers"])
+            should_fetch = (now - _dynamic_ice_cache["fetched_at"]) > _dynamic_ice_cache["ttl"]
+        if should_fetch:
             try:
-                req = Request(metered_url, headers={"User-Agent": "MarbouaaServer/2.2"})
+                req = Request(metered_url, headers={"User-Agent": "MarbouaaServer/2.3"})
                 with urlopen(req, timeout=3) as resp:
                     if resp.status == 200:
                         data = json.loads(resp.read().decode("utf-8"))
                         if isinstance(data, list):
-                            _dynamic_ice_cache["servers"] = [
-                                item for item in data if isinstance(item, dict)
-                            ]
-                            _dynamic_ice_cache["fetched_at"] = now
-            except Exception:
-                pass
-        servers.extend(_dynamic_ice_cache["servers"])
+                            cleaned = [item for item in data if isinstance(item, dict)]
+                            with _ice_lock:
+                                _dynamic_ice_cache["servers"] = cleaned
+                                _dynamic_ice_cache["fetched_at"] = now
+                                _dynamic_ice_cache["ttl"] = 300.0
+                            cached = cleaned
+            except Exception as e:
+                logger.warning("Metered ICE fetch failed: %s", type(e).__name__)
+                # Back off for 60s instead of stalling every /ice request for 3s
+                with _ice_lock:
+                    _dynamic_ice_cache["fetched_at"] = now
+                    _dynamic_ice_cache["ttl"] = 60.0
+        servers.extend(cached)
 
     servers.extend(DEFAULT_ICE_SERVERS)
     return servers
@@ -137,7 +190,7 @@ def add_cors_headers(response):
     ):
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
-    else:
+    elif request.path in ("/", "/health"):
         response.headers["Access-Control-Allow-Origin"] = "*"
 
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, HEAD, OPTIONS"
@@ -179,6 +232,8 @@ def health():
 def get_ice_servers():
     if request.method == "OPTIONS":
         return make_response("", 204)
+    if _is_rate_limited(f"ice:{_client_ip()}", RATE_LIMIT_ICE_MAX):
+        return jsonify({"ok": False, "error": "rate_limited"}), 429
     return jsonify(
         {
             "ok": True,
@@ -193,32 +248,33 @@ def send_push():
     if request.method == "OPTIONS":
         return make_response("", 204)
 
-    client_ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "unknown").split(",")[0].strip()
-    if _is_rate_limited(client_ip):
+    if _is_rate_limited(f"send:{_client_ip()}", RATE_LIMIT_SEND_MAX):
         return jsonify({"ok": False, "error": "rate_limited"}), 429
 
     verified_uid, auth_err = _verify_optional_firebase_auth()
     if auth_err is not None:
         return jsonify({"ok": False, "error": auth_err[0]}), auth_err[1]
 
-    payload = request.get_json(silent=True) or {}
-    token = (payload.get("token") or "").strip()
-    msg_type = (payload.get("type") or "message").strip()
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "invalid_json_object"}), 400
+
+    token = _safe_str(payload.get("token"), max_len=1024)
+    msg_type = _safe_str(payload.get("type") or "message", max_len=32)
 
     if not token:
         return jsonify({"ok": False, "error": "missing token"}), 400
 
     if msg_type == "call":
-        call_id = (payload.get("callId") or "").strip()
-        caller_id = (payload.get("callerId") or "").strip()
-        if verified_uid and caller_id and verified_uid != caller_id:
-            return jsonify({"ok": False, "error": "caller_mismatch"}), 403
-        caller_name = ((payload.get("callerName") or "متصل").strip())[:120]
-        caller_photo = _safe_http_url(payload.get("callerPhoto") or "")
-        is_video = str(payload.get("isVideo") or "false").lower() == "true"
-
+        call_id = _safe_str(payload.get("callId"), max_len=128)
+        caller_id = _safe_str(payload.get("callerId"), max_len=128)
         if not call_id or not caller_id:
             return jsonify({"ok": False, "error": "missing callId or callerId"}), 400
+        if verified_uid and verified_uid != caller_id:
+            return jsonify({"ok": False, "error": "caller_mismatch"}), 403
+        caller_name = _safe_str(payload.get("callerName") or "متصل", max_len=120) or "متصل"
+        caller_photo = _safe_http_url(payload.get("callerPhoto"))
+        is_video = _safe_str(payload.get("isVideo") or "false", max_len=10).lower() == "true"
 
         msg = messaging.Message(
             token=token,
@@ -236,15 +292,20 @@ def send_push():
             ),
             apns=messaging.APNSConfig(
                 headers={
+                    "apns-push-type": "background",
                     "apns-priority": "10",
                     "apns-expiration": str(int(time.time()) + 45),
                 },
+                payload=messaging.APNSPayload(aps=messaging.Aps(content_available=True)),
             ),
         )
     elif msg_type == "call_cancel":
-        call_id = (payload.get("callId") or "").strip()
+        call_id = _safe_str(payload.get("callId"), max_len=128)
+        caller_id = _safe_str(payload.get("callerId"), max_len=128)
         if not call_id:
             return jsonify({"ok": False, "error": "missing callId"}), 400
+        if verified_uid and caller_id and verified_uid != caller_id:
+            return jsonify({"ok": False, "error": "caller_mismatch"}), 403
 
         msg = messaging.Message(
             token=token,
@@ -256,14 +317,24 @@ def send_push():
                 priority="high",
                 ttl=timedelta(seconds=30),
             ),
+            apns=messaging.APNSConfig(
+                headers={
+                    "apns-push-type": "background",
+                    "apns-priority": "5",
+                    "apns-expiration": str(int(time.time()) + 30),
+                },
+                payload=messaging.APNSPayload(aps=messaging.Aps(content_available=True)),
+            ),
         )
     else:
-        title = ((payload.get("title") or payload.get("senderName") or "رسالة جديدة").strip())[:120]
-        body = ((payload.get("body") or payload.get("text") or "").strip())[:1000]
-        chat_id = (payload.get("chatId") or "").strip()
-        sender_id = (payload.get("senderId") or "").strip()
+        title = _safe_str(payload.get("title") or payload.get("senderName") or "رسالة جديدة", max_len=120) or "رسالة جديدة"
+        body = _safe_str(payload.get("body") or payload.get("text"), max_len=1000)
+        chat_id = _safe_str(payload.get("chatId"), max_len=128)
+        sender_id = _safe_str(payload.get("senderId"), max_len=128)
         if verified_uid and sender_id and verified_uid != sender_id:
             return jsonify({"ok": False, "error": "sender_mismatch"}), 403
+        if verified_uid and not sender_id:
+            sender_id = verified_uid
 
         if not body:
             return jsonify({"ok": False, "error": "missing body"}), 400
@@ -285,6 +356,10 @@ def send_push():
                 "text": body,
             },
             android=messaging.AndroidConfig(**android_kwargs),
+            apns=messaging.APNSConfig(
+                headers={"apns-push-type": "background", "apns-priority": "5"},
+                payload=messaging.APNSPayload(aps=messaging.Aps(content_available=True)),
+            ),
         )
 
     try:
@@ -293,7 +368,8 @@ def send_push():
     except messaging.UnregisteredError:
         return jsonify({"ok": False, "error": "unregistered_token"}), 410
     except Exception as e:
-        return jsonify({"ok": False, "error": str(e)}), 500
+        logger.error("FCM send failed: %s", type(e).__name__)
+        return jsonify({"ok": False, "error": "push_send_failed"}), 500
 
 
 if __name__ == "__main__":
